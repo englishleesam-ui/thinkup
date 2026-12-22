@@ -38,6 +38,19 @@
     td.day-cell.active::after { content: "예정"; font-size: 0.72rem; font-weight: 900; color: #713f12; }
     tr.hidden { display: none; }
     .loading, .empty { padding: 3rem 1rem; text-align: center; color: #64748b; font-weight: 800; }
+    .entry { margin-bottom: 1.2rem; }
+    .entry-body { padding: 1.2rem; display: grid; gap: 0.9rem; }
+    .day-picks { display: flex; gap: 0.45rem; flex-wrap: wrap; }
+    .day-pick { min-width: 46px; border: 1px solid #cbd8e4; border-radius: 10px; padding: 0.6rem 0.8rem; background: #fff; color: #172033; font-weight: 900; cursor: pointer; }
+    .day-pick.on { background: #fff200; border-color: #facc15; color: #713f12; }
+    .entry textarea { width: 100%; min-height: 120px; border: 1px solid #cbd8e4; border-radius: 10px; padding: 0.8rem; font: inherit; line-height: 1.6; resize: vertical; }
+    .entry-row { display: flex; gap: 0.8rem; align-items: center; justify-content: space-between; flex-wrap: wrap; font-size: 0.9rem; }
+    .entry-list { display: grid; grid-template-columns: repeat(auto-fill, minmax(230px, 1fr)); gap: 0.5rem; }
+    .entry-item { border: 1px solid #dbe6ef; border-radius: 10px; padding: 0.6rem 0.75rem; font-size: 0.88rem; }
+    .entry-item.new { background: #ecfdf5; border-color: #6ee7b7; }
+    .entry-item.ask { background: #fff7ed; border-color: #fdba74; }
+    .entry-item select { width: 100%; margin-top: 0.4rem; padding: 0.4rem; font: inherit; }
+    .save-btn:disabled { background: #94a3b8; cursor: not-allowed; }
     @media (max-width: 720px) {
       .panel-head { align-items: stretch; flex-direction: column; }
       .tools { justify-content: stretch; }
@@ -55,6 +68,24 @@
   </div>
 
   <main class="wrap">
+    <section class="panel entry">
+      <div class="panel-head">
+        <div>
+          <div class="panel-title">시간표 넣기</div>
+          <div class="panel-sub">요일을 고르고 이름을 넣으면 기존 학생은 출석코드를 찾아 붙이고, 신규 학생은 새 코드를 만듭니다. 매주 같은 요일에 적용됩니다.</div>
+        </div>
+      </div>
+      <div class="entry-body">
+        <div class="day-picks" id="entryDays"></div>
+        <textarea id="entryNames" aria-label="학생 이름" oninput="previewEntry()" placeholder="이름을 쉼표나 줄바꿈으로 구분해 넣으세요.&#10;신규 학생은 앞에 학년을 적으면 됩니다.&#10;예) 중1 홍길동, 김하나"></textarea>
+        <div class="entry-list" id="entryList"></div>
+        <div class="entry-row">
+          <label><input type="checkbox" id="entryReplace" onchange="renderEntry()"> 선택한 요일의 기존 명단을 지우고 이 명단으로 교체</label>
+          <button class="save-btn" id="entryBtn" onclick="applyEntry()" disabled>시간표에 넣기</button>
+        </div>
+        <div class="panel-sub" id="entryStatus" role="status"></div>
+      </div>
+    </section>
     <section class="panel">
       <div class="panel-head">
         <div>
@@ -93,7 +124,7 @@
 if (!sessionStorage.getItem('thinkup_admin')) location.href = './';
 
 const DAY_CODES = ['mon','tue','wed','thu','fri','sat','sun'];
-const DAY_LABEL = {mon:'월',tue:'화',wed:'수',thu:'수',fri:'금',sat:'토',sun:'일'};
+const DAY_LABEL = {mon:'월',tue:'화',wed:'수',thu:'목',fri:'금',sat:'토',sun:'일'};
 const GRADE_ORDER = ['초3','초4','초5','초6','중1','중2','중3','고1','고2','고3'];
 let students = [];
 let expectedByDay = {};
@@ -176,6 +207,7 @@ function toggleDay(code, day) {
 
 async function saveExpectedDays() {
   clearTimeout(saveTimer);
+  saveTimer = null;
   const btn = document.getElementById('saveBtn');
   btn.classList.add('saving');
   btn.textContent = '저장 중...';
@@ -202,7 +234,158 @@ async function saveExpectedDays() {
   }
 }
 
-loadData();
+// ── 시간표 넣기 ──────────────────────────────────────────────────────────────
+// 출석코드 첫 자리 규칙은 timetable.html의 GRADES와 같습니다.
+const GRADE_PREFIX = {초3:3,초4:4,초5:5,초6:6,중1:7,중2:8,중3:9,고1:1,고2:2,고3:0};
+const GRADE_RE = '(초[3-6]|중[1-3]|고[1-3])';
+const entryDays = new Set();
+let entryRows = [];
+let entryBusy = false;
+
+const nameKey = name => String(name).replace(/\s+/g, '').toLowerCase();
+
+function parseEntry(text) {
+  const rows = [];
+  let grade = '';
+  const add = (name, hint) => { if (nameKey(name)) rows.push({ name: name.trim(), grade: hint }); };
+  text.split(/[\n,;\t，、]+/).forEach(raw => {
+    let token = raw.trim().replace(/^\d+[.)]\s*/, '');
+    const head = token.match(new RegExp('^' + GRADE_RE + '(?:학년)?\\s*[:：]?\\s*'));
+    if (head) { grade = head[1]; token = token.slice(head[0].length); }
+    const tail = token.match(new RegExp('^(.+?)\\s*\\(?' + GRADE_RE + '\\)?$'));
+    if (tail) { add(tail[1], tail[2]); return; }
+    if (students.some(s => nameKey(s.name) === nameKey(token))) { add(token, grade); return; }
+    token.split(/\s+/).forEach(name => add(name, grade));
+  });
+  return rows;
+}
+
+function nextCode(grade, used) {
+  const start = GRADE_PREFIX[grade] * 1000;
+  for (let i = 1; i <= 999; i++) {
+    const code = String(start + i).padStart(4, '0');
+    if (!used.has(code)) return code;
+  }
+  return '';
+}
+
+function previewEntry() {
+  entryRows = parseEntry(document.getElementById('entryNames').value).map(row => {
+    const matches = students.filter(s => nameKey(s.name) === nameKey(row.name));
+    const sameGrade = row.grade ? matches.filter(s => s.grade === row.grade) : matches;
+    // 동명이인이거나 적은 학년과 등록된 학년이 다르면 직접 고르게 합니다.
+    const choice = sameGrade.length === 1 ? sameGrade[0].code
+      : (!matches.length && row.grade ? 'new:' + row.grade : '');
+    return { name: row.name, matches, choice, ask: !choice };
+  });
+  document.getElementById('entryStatus').textContent = '';
+  renderEntry();
+}
+
+function resolveEntry() {
+  const used = new Set(students.map(s => s.code));
+  const seen = new Map();
+  return entryRows.map(row => {
+    if (!row.choice) return { ...row, student: null };
+    const isNew = row.choice.startsWith('new:');
+    const key = isNew ? row.choice + nameKey(row.name) : row.choice;
+    if (seen.has(key)) return { ...row, student: seen.get(key), isNew, duplicate: true };
+    let student;
+    if (isNew) {
+      const grade = row.choice.slice(4);
+      const code = nextCode(grade, used);
+      student = code ? { code, name: row.name, grade } : null;
+      used.add(code);
+    } else {
+      student = students.find(s => s.code === row.choice);
+    }
+    seen.set(key, student);
+    return { ...row, student, isNew, duplicate: false };
+  });
+}
+
+function renderEntry() {
+  document.getElementById('entryDays').innerHTML = DAY_CODES.map(day =>
+    `<button type="button" class="day-pick ${entryDays.has(day) ? 'on' : ''}" aria-pressed="${entryDays.has(day)}" onclick="toggleEntryDay('${day}')">${DAY_LABEL[day]}</button>`).join('');
+  const rows = resolveEntry();
+  document.getElementById('entryList').innerHTML = rows.map((row, i) => {
+    const s = row.student;
+    const info = row.duplicate ? '중복 입력 · 한 번만 넣습니다'
+      : s ? `${escapeHtml(s.grade)} · ${escapeHtml(s.code)} · ${row.isNew ? '신규 코드' : '기존 학생'}`
+      : row.choice ? '이 학년의 코드가 모두 사용 중입니다'
+      : row.matches.length ? '어느 학생인지 골라주세요' : '신규 학생입니다. 학년을 골라주세요';
+    const select = row.ask ? `<select aria-label="${escapeHtml(row.name)} 선택" onchange="chooseEntry(${i}, this.value)"><option value="">선택</option>` +
+      row.matches.map(m => `<option value="${escapeHtml(m.code)}" ${row.choice === m.code ? 'selected' : ''}>기존 ${escapeHtml(m.grade)} · ${escapeHtml(m.code)}</option>`).join('') +
+      GRADE_ORDER.map(g => `<option value="new:${g}" ${row.choice === 'new:' + g ? 'selected' : ''}>신규 ${g}</option>`).join('') + '</select>' : '';
+    return `<div class="entry-item ${!s ? 'ask' : row.isNew ? 'new' : ''}"><strong>${escapeHtml(row.name)}</strong><div>${info}</div>${select}</div>`;
+  }).join('');
+  document.getElementById('entryBtn').disabled =
+    entryBusy || !entryDays.size || !rows.length || rows.some(row => !row.student);
+}
+
+function toggleEntryDay(day) {
+  if (!entryDays.delete(day)) entryDays.add(day);
+  renderEntry();
+}
+
+function chooseEntry(index, value) {
+  entryRows[index].choice = value;
+  renderEntry();
+}
+
+async function applyEntry() {
+  const rows = resolveEntry().filter(row => !row.duplicate);
+  if (entryBusy || !entryDays.size || !rows.length || rows.some(row => !row.student)) return;
+  const days = DAY_CODES.filter(day => entryDays.has(day));
+  const label = days.map(day => DAY_LABEL[day]).join('·');
+  const replace = document.getElementById('entryReplace').checked;
+  if (replace && !confirm(`${label}요일의 기존 명단을 지우고 ${rows.length}명으로 교체할까요?`)) return;
+  const status = document.getElementById('entryStatus');
+  const newcomers = rows.filter(row => row.isNew).map(row => row.student);
+  entryBusy = true;
+  renderEntry();
+  status.textContent = '저장 중...';
+  try {
+    // 아래 표에서 저장 대기 중인 변경이 있으면 먼저 저장합니다.
+    if (saveTimer) { await saveExpectedDays(); }
+    const ref = db.collection('timetable').doc('expected_attendance');
+    await db.runTransaction(async tx => {
+      const doc = await tx.get(ref);
+      const saved = doc.exists ? (doc.data().days || {}) : {};
+      for (const student of newcomers) {
+        const taken = await tx.get(db.collection('students').doc(student.code));
+        if (taken.exists) throw new Error(`${student.code} 코드가 방금 다른 학생에게 배정되었습니다. 새로고침 후 다시 넣어주세요.`);
+      }
+      const changed = {};
+      days.forEach(day => {
+        const byCode = new Map((replace ? [] : saved[day] || []).map(s => [String(s.code).padStart(4, '0'), s]));
+        rows.forEach(({ student }) => byCode.set(student.code, { code: student.code, name: student.name, grade: student.grade }));
+        changed[day] = [...byCode.values()];
+      });
+      newcomers.forEach(s => tx.set(db.collection('students').doc(s.code),
+        { name: s.name, studentName: s.name, code: s.code, grade: s.grade }));
+      tx.set(ref, {
+        days: { ...saved, ...changed },
+        updatedAt: firebase.firestore.FieldValue.serverTimestamp(),
+        updatedBy: 'admin'
+      }, { merge: true });
+    });
+    document.getElementById('entryNames').value = '';
+    document.getElementById('entryReplace').checked = false;
+    entryRows = [];
+    status.textContent = `${label}요일에 ${rows.length}명 저장 완료` +
+      (newcomers.length ? ` · 신규 코드: ${newcomers.map(s => `${s.name} ${s.code}`).join(', ')}` : '');
+    await loadData();
+  } catch (error) {
+    status.textContent = '저장 실패: ' + error.message;
+  } finally {
+    entryBusy = false;
+    renderEntry();
+  }
+}
+
+renderEntry();
+loadData().then(() => { if (document.getElementById('entryNames').value) previewEntry(); });
 </script>
 </body>
 </html>
